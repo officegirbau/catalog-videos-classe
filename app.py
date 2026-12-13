@@ -170,19 +170,8 @@ def parse_whatsapp_export(text):
 
 def fetch_og_metadata(url, timeout=8):
     """Torna dict amb title/description/image del link, o {} si Instagram el bloqueja."""
-    req = urllib.request.Request(
-        url,
-        headers={
-            "User-Agent": (
-                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
-                "(KHTML, like Gecko) Chrome/124.0 Safari/537.36"
-            ),
-            "Accept-Language": "ca,es;q=0.9,en;q=0.8",
-        },
-    )
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
-            html = resp.read(300_000).decode("utf-8", errors="replace")
+        html = _fetch_html(url, timeout=timeout)
     except (urllib.error.URLError, OSError, ValueError):
         return {}
     meta = {}
@@ -223,6 +212,94 @@ def extract_title(html):
     if j == -1 or k == -1:
         return ""
     return html[j + 1:k].strip()
+
+
+def fetch_instagram_data(url, timeout=8):
+    """Metadades completes d'un vídeo: OpenGraph + caption de la pàgina d'embed.
+
+    Torna un dict amb title/description/author/image, o {} si no s'hi arriba.
+    """
+    meta = fetch_og_metadata(url, timeout=timeout)
+    try:
+        html = _fetch_html(url.rstrip("/") + "/embed/captioned/", timeout=timeout)
+    except (urllib.error.URLError, OSError, ValueError):
+        html = ""
+    if html:
+        m = re.search(
+            r'"edge_media_to_caption":\s*\{"edges":\s*\[\s*\{"node":\s*\{"text":'
+            r'("(?:[^"\\]|\\.)*")',
+            html,
+        )
+        caption = _json_string(m.group(1)) if m else ""
+        if caption:
+            prev = meta.get("description", "")
+            meta["description"] = (prev + "\n" + caption).strip() if prev else caption
+            meta.setdefault("title", caption[:80])
+        m = re.search(r'"username":"((?:[^"\\]|\\.)*)"', html)
+        if m:
+            meta.setdefault("author", _json_string(m.group(1)))
+        m = re.search(r'"display_url":"((?:[^"\\]|\\.)*)"', html)
+        if m:
+            meta.setdefault("image", _json_string(m.group(1)))
+    return meta
+
+
+def _json_string(quoted):
+    """Decodifica un string JSON/JS entre cometes ('\\n', '\\uXXXX', '\\' ...)."""
+    if not quoted:
+        return ""
+    raw = quoted.group(1) if hasattr(quoted, "group") else quoted
+    if len(raw) >= 2 and raw.startswith('"') and raw.endswith('"'):
+        raw = raw[1:-1]
+    try:
+        return json.loads(f'"{raw}"')
+    except json.JSONDecodeError:
+        pass
+    out = []
+    i = 0
+    escapes = {"n": "\n", "t": "\t", "r": "\r", "b": "\b", "f": "\f",
+               '"': '"', "'": "'", "\\": "\\", "/": "/"}
+    while i < len(raw):
+        c = raw[i]
+        if c == "\\" and i + 1 < len(raw):
+            n = raw[i + 1]
+            if n in escapes:
+                out.append(escapes[n])
+                i += 2
+                continue
+            if n == "u" and i + 5 < len(raw):
+                try:
+                    out.append(chr(int(raw[i + 2:i + 6], 16)))
+                    i += 6
+                    continue
+                except ValueError:
+                    pass
+            out.append(n)
+            i += 2
+            continue
+        out.append(c)
+        i += 1
+    text = "".join(out)
+    try:
+        text = text.encode("utf-16", "surrogatepass").decode("utf-16")
+    except (UnicodeDecodeError, UnicodeEncodeError):
+        pass
+    return text
+
+
+def _fetch_html(url, timeout=8):
+    req = urllib.request.Request(
+        url,
+        headers={
+            "User-Agent": (
+                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+                "(KHTML, like Gecko) Chrome/124.0 Safari/537.36"
+            ),
+            "Accept-Language": "ca,es;q=0.9,en;q=0.8",
+        },
+    )
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        return resp.read(500_000).decode("utf-8", errors="replace")
 
 
 # ---------------------------------------------------------------- IA de Mistral
@@ -463,7 +540,7 @@ class Handler(BaseHTTPRequestHandler):
         for row in pending:
             vid, url = row["id"], row["url"]
             try:
-                meta = fetch_og_metadata(url)
+                meta = fetch_instagram_data(url)
                 result = classify_video(meta)
                 status = "review" if result["course"] == "revisar" else "ready"
                 if status == "ready":
@@ -476,7 +553,8 @@ class Handler(BaseHTTPRequestHandler):
                            title=?, author=?, thumb=?, updated_at=? WHERE id=?""",
                         (
                             status, result["course"], result["summary"], result["fitxa"],
-                            meta.get("title"), None, meta.get("image"), now_iso(), vid,
+                            meta.get("title"), meta.get("author"), meta.get("image"),
+                            now_iso(), vid,
                         ),
                     )
             except Exception as e:

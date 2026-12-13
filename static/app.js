@@ -109,10 +109,28 @@ function videoCard(v) {
 
   const meta = document.createElement("p");
   meta.className = "meta";
-  meta.textContent = v.message_date
-    ? `Enviat el ${v.message_date.slice(0, 10)}`
-    : "Data desconeguda";
+  const bits = [];
+  if (v.author) bits.push(`@${v.author}`);
+  bits.push(v.message_date ? `Enviat el ${v.message_date.slice(0, 10)}` : "Data desconeguda");
+  meta.textContent = bits.join(" · ");
   body.appendChild(meta);
+
+  const embedUrl = instagramEmbedUrl(v.url);
+  if (embedUrl) {
+    const det = document.createElement("details");
+    const sum = document.createElement("summary");
+    sum.textContent = "Veure el vídeo aquí";
+    const frame = document.createElement("iframe");
+    frame.className = "ig-embed";
+    frame.src = embedUrl;
+    frame.loading = "lazy";
+    frame.allowFullscreen = true;
+    frame.scrolling = "no";
+    frame.title = "Vídeo d'Instagram";
+    det.appendChild(sum);
+    det.appendChild(frame);
+    body.appendChild(det);
+  }
 
   const badgeRow = document.createElement("div");
   const badge = document.createElement("span");
@@ -242,6 +260,11 @@ function thumbPlaceholder() {
   return d;
 }
 
+function instagramEmbedUrl(url) {
+  const m = url.match(/^https:\/\/www\.instagram\.com\/(reel|p)\/([^/]+)\//);
+  return m ? `https://www.instagram.com/${m[1]}/${m[2]}/embed/` : null;
+}
+
 async function patchVideo(id, fields) {
   return api(`/api/videos/${id}`, {
     method: "PATCH",
@@ -293,23 +316,26 @@ async function uploadFile(file) {
     box.classList.remove("hidden");
     box.innerHTML = `<strong>Fet!</strong> He trobat ${res.links_trobats} links d'Instagram
       (${res.nouvus} de nous al catàleg).`;
-    $("#btn-process").disabled = res.nouvus === 0;
+    $("#btn-process").disabled = true;
     if (res.nouvus > 0) {
-      $("#process-status").textContent = `${res.nouvus} vídeos esperant la IA.`;
+      await runProcess();
+    } else {
+      $("#process-status").textContent = "Cap vídeo nou: tots ja eren al catàleg.";
+      toast("Cap vídeo nou al fitxer");
     }
   } catch (e) {
     toast(`No he pogut llegir el fitxer: ${e.message}`);
   }
 }
 
-$("#btn-process").addEventListener("click", async () => {
+async function runProcess() {
   const btn = $("#btn-process");
   btn.disabled = true;
   $("#process-status").textContent = "Processant… pot trigar uns minuts, no tanquis l'app.";
   try {
     const res = await api("/api/process", { method: "POST" });
-    let msg = `Fet: ${res.processats} vídeos classificats`;
-    if (res.a_revisar) msg += `, ${res.a_revisar} a revisar a mà`;
+    let msg = `Fet: ${res.processats} vídeos classificats automàticament`;
+    if (res.a_revisar) msg += `, ${res.a_revisar} amb poca informació (revisa'ls quan vulguis)`;
     if (res.errors && res.errors.length) msg += `. Problemes: ${res.errors[0]}`;
     $("#process-status").textContent = msg;
     toast(msg, 4000);
@@ -320,7 +346,9 @@ $("#btn-process").addEventListener("click", async () => {
   } finally {
     btn.disabled = false;
   }
-});
+}
+
+$("#btn-process").addEventListener("click", runProcess);
 
 /* ---------------- configuració ---------------- */
 
