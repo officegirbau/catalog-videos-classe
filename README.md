@@ -19,9 +19,10 @@ Cursos: Ciberseguretat · IA · WhatsApp · Tecnologia sense por · Altres · Ca
 
 - **Python 3.9 o superior** ([descarregar Python](https://www.python.org/downloads/)).
   A macOS ja hi és, normalment. A Windows, instal·la'l marcant l'opció *"Add Python to PATH"*.
-- Una **clau d'API gratuïta de Mistral** (nivell gratuït "Experiment"): crea un compte a
-  [console.mistral.ai](https://console.mistral.ai), secció *API Keys* → *Create new key*.
-  No cal cap targeta.
+- Una **clau d'API gratuïta** d'un dels proveïdors d'IA que accepta l'app (sense targeta):
+  - **Google Gemini** (recomanat): [aistudio.google.com/apikey](https://aistudio.google.com/apikey) → *Create API key*.
+  - **Groq**: [console.groq.com/keys](https://console.groq.com/keys) → *Create API key*.
+  - Mistral només amb pla de pagament (el pla gratuït de Mistral no inclou ús de l'API).
 
 ## Posar-la en marxa
 
@@ -34,8 +35,9 @@ Cursos: Ciberseguretat · IA · WhatsApp · Tecnologia sense por · Altres · Ca
    ```
 
 3. S'obre el navegador a `http://localhost:8000` (si no, obre'l tu).
-4. Primera vegada: a la pestanya **Configuració**, enganxa la teva clau d'API de Mistral i desa.
-   La clau es guarda només al teu ordinador, a `data/config.json` (mai es puja a GitHub).
+4. Primera vegada: a la pestanya **Configuració**, tria el proveïdor (Gemini), enganxa la teva
+   clau d'API i desa. La clau es guarda només al teu ordinador, a `data/config.json`
+   (mai es puja a GitHub).
 
 ## Estructura
 

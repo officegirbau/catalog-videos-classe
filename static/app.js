@@ -352,12 +352,39 @@ $("#btn-process").addEventListener("click", runProcess);
 
 /* ---------------- configuració ---------------- */
 
+let PROVIDERS = [];
+
 async function loadConfig() {
   const cfg = await api("/api/config");
+  PROVIDERS = cfg.providers || [];
+  const sel = $("#provider");
+  sel.innerHTML = "";
+  for (const p of PROVIDERS) {
+    const o = document.createElement("option");
+    o.value = p.id;
+    o.textContent = p.name;
+    sel.appendChild(o);
+  }
+  sel.value = cfg.provider;
+  updateKeyHelp();
   const el = $("#key-status");
-  el.textContent = cfg.has_key ? "✓ Clau d'API configurada" : "✗ Encara no has desat cap clau d'API";
+  const name = PROVIDERS.find((p) => p.id === cfg.provider)?.name || cfg.provider;
+  el.textContent = cfg.has_key
+    ? `✓ Clau d'API configurada (${name})`
+    : `✗ Falta la clau d'API (proveïdor actual: ${name})`;
   el.className = "key-status " + (cfg.has_key ? "ok" : "ko");
 }
+
+function updateKeyHelp() {
+  const p = PROVIDERS.find((p) => p.id === $("#provider").value);
+  if (!p) { $("#key-help").textContent = ""; return; }
+  const free = p.id !== "mistral";
+  $("#key-help").innerHTML = free
+    ? `Crea la clau gratuïta (sense targeta) a <a href="${p.key_url}" target="_blank" rel="noopener">${p.key_url}</a> → <em>Create API key</em>.`
+    : `Mistral requereix un pla de pagament; es recomana Gemini o Groq, que són gratuïts. Clau: <a href="${p.key_url}" target="_blank" rel="noopener">${p.key_url}</a>`;
+}
+
+$("#provider").addEventListener("change", updateKeyHelp);
 
 $("#btn-save-key").addEventListener("click", async () => {
   const key = $("#api-key").value.trim();
@@ -366,7 +393,7 @@ $("#btn-save-key").addEventListener("click", async () => {
     await api("/api/config", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ api_key: key }),
+      body: JSON.stringify({ api_key: key, provider: $("#provider").value }),
     });
     $("#api-key").value = "";
     toast("Clau desada");
