@@ -1,0 +1,78 @@
+<!DOCTYPE html>
+<html lang="ca">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Catàleg de vídeos didàctics</title>
+  <link rel="stylesheet" href="/static/styles.css">
+</head>
+<body>
+  <header>
+    <h1>🎬 Catàleg de vídeos didàctics</h1>
+    <nav>
+      <button id="tab-catalog" class="tab active" data-tab="catalog">Catàleg</button>
+      <button id="tab-upload" class="tab" data-tab="upload">Carregar vídeos</button>
+      <button id="tab-config" class="tab" data-tab="config">Configuració</button>
+    </nav>
+  </header>
+
+  <main>
+    <!-- ============ CATÀLEG ============ -->
+    <section id="panel-catalog" class="panel active">
+      <div class="filters">
+        <div id="course-chips" class="chips"></div>
+        <input id="search" type="search" placeholder="Cercar al catàleg… (ex: contrasenyes, phishing, xatbot)">
+      </div>
+      <div id="videos" class="videos"></div>
+      <p id="catalog-empty" class="empty hidden">
+        Encara no hi ha vídeos. Puja l'export del xat de WhatsApp a la pestanya «Carregar vídeos».
+      </p>
+    </section>
+
+    <!-- ============ CARREGAR ============ -->
+    <section id="panel-upload" class="panel">
+      <h2>1. Exporta el xat de WhatsApp</h2>
+      <ol class="steps">
+        <li>Al mòbil, obre el <strong>xat amb tu mateix</strong>.</li>
+        <li>Toca el nom del xat (a dalt) → baixa fins a <strong>Exportar xat</strong>.</li>
+        <li>Trià <strong>Sense multimèdia</strong> → desa o comparteix el fitxer <code>.txt</code>.</li>
+      </ol>
+
+      <h2>2. Puja el fitxer aquí</h2>
+      <div id="dropzone" class="dropzone">
+        <p><strong>Arrossega el fitxer .txt aquí</strong><br>o</p>
+        <label class="button" for="file-input">Tria el fitxer…</label>
+        <input id="file-input" type="file" accept=".txt,text/plain">
+        <p id="file-name" class="muted"></p>
+      </div>
+
+      <div id="upload-result" class="result hidden"></div>
+
+      <div class="process-row">
+        <button id="btn-process" class="button primary" disabled>3. Processar vídeos nous amb la IA</button>
+        <span id="process-status" class="muted"></span>
+      </div>
+      <p class="muted">La IA classifica cada vídeo, en fa el resum i escriu la fitxa didàctica.
+      Triga uns segons per vídeo. Els vídeos que Instagram no deixa llegir queden com «Cal revisar».</p>
+    </section>
+
+    <!-- ============ CONFIGURACIÓ ============ -->
+    <section id="panel-config" class="panel">
+      <h2>Clau d'API de Mistral</h2>
+      <p id="key-status" class="key-status"></p>
+      <p>Es fa servir el <strong>nivell gratuït</strong> de Mistral. Crea la clau a
+        <a href="https://console.mistral.ai/api-keys" target="_blank" rel="noopener">console.mistral.ai → API Keys</a>
+        → <em>Create new key</em>. No cal cap targeta.</p>
+      <div class="key-row">
+        <input id="api-key" type="password" placeholder="Enganxa aquí la teva clau d'API">
+        <button id="btn-save-key" class="button primary">Desar</button>
+      </div>
+      <p class="muted">La clau es guarda només al teu ordinador, al fitxer <code>data/config.json</code>,
+      que no es puja mai a GitHub.</p>
+    </section>
+  </main>
+
+  <div id="toast" class="toast hidden"></div>
+  <script src="/static/app.js"></script>
+</body>
+</html>

@@ -1,0 +1,360 @@
+/* Catàleg de vídeos didàctics — lògica de la interfície */
+"use strict";
+
+const $ = (sel) => document.querySelector(sel);
+
+let COURSES = [];
+let currentCourse = "tots";
+let searchTimer = null;
+
+function toast(msg, ms = 2600) {
+  const el = $("#toast");
+  el.textContent = msg;
+  el.classList.remove("hidden");
+  clearTimeout(el._t);
+  el._t = setTimeout(() => el.classList.add("hidden"), ms);
+}
+
+async function api(path, options = {}) {
+  const res = await fetch(path, options);
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error(data.error || `Error ${res.status}`);
+  return data;
+}
+
+/* ---------------- pestanyes ---------------- */
+
+document.querySelectorAll(".tab").forEach((btn) => {
+  btn.addEventListener("click", () => {
+    document.querySelectorAll(".tab").forEach((b) => b.classList.remove("active"));
+    document.querySelectorAll(".panel").forEach((p) => p.classList.remove("active"));
+    btn.classList.add("active");
+    $(`#panel-${btn.dataset.tab}`).classList.add("active");
+    if (btn.dataset.tab === "catalog") loadCatalog();
+    if (btn.dataset.tab === "config") loadConfig();
+  });
+});
+
+/* ---------------- catàleg ---------------- */
+
+function courseName(id) {
+  const c = COURSES.find((c) => c.id === id);
+  return c ? c.name : id;
+}
+
+async function loadCourses() {
+  COURSES = await api("/api/courses");
+  const chips = $("#course-chips");
+  chips.innerHTML = "";
+  const stats = await api("/api/stats");
+  const all = [
+    { id: "tots", name: `Tots (${stats.tots || 0})` },
+    { id: "sense_classificar", name: `Sense classificar (${(stats.revisar || 0) + (stats.sense || 0)})` },
+    ...COURSES.map((c) => ({ id: c.id, name: `${c.name} (${stats[c.id] || 0})` })),
+  ];
+  for (const c of all) {
+    const chip = document.createElement("button");
+    chip.className = "chip" + (c.id === currentCourse ? " active" : "");
+    chip.textContent = c.name;
+    chip.addEventListener("click", () => {
+      currentCourse = c.id;
+      chips.querySelectorAll(".chip").forEach((x) => x.classList.remove("active"));
+      chip.classList.add("active");
+      loadCatalog();
+    });
+    chips.appendChild(chip);
+  }
+}
+
+async function loadCatalog() {
+  const q = $("#search").value.trim();
+  const params = new URLSearchParams({ course: currentCourse });
+  if (q) params.set("q", q);
+  let videos;
+  try {
+    videos = await api(`/api/videos?${params}`);
+  } catch (e) {
+    toast(`No he pogut carregar el catàleg: ${e.message}`);
+    return;
+  }
+  await loadCourses();
+  const box = $("#videos");
+  box.innerHTML = "";
+  $("#catalog-empty").classList.toggle("hidden", videos.length > 0);
+  for (const v of videos) box.appendChild(videoCard(v));
+}
+
+function videoCard(v) {
+  const el = document.createElement("article");
+  el.className = "video" + (v.used ? " used" : "");
+
+  const media = document.createElement("div");
+  if (v.thumb) {
+    const img = document.createElement("img");
+    img.className = "thumb";
+    img.src = v.thumb;
+    img.alt = "";
+    img.loading = "lazy";
+    img.onerror = () => { img.replaceWith(thumbPlaceholder()); };
+    media.appendChild(img);
+  } else {
+    media.appendChild(thumbPlaceholder());
+  }
+
+  const body = document.createElement("div");
+
+  const title = document.createElement("h3");
+  title.textContent = v.title || "Vídeo d'Instagram";
+  body.appendChild(title);
+
+  const meta = document.createElement("p");
+  meta.className = "meta";
+  meta.textContent = v.message_date
+    ? `Enviat el ${v.message_date.slice(0, 10)}`
+    : "Data desconeguda";
+  body.appendChild(meta);
+
+  const badgeRow = document.createElement("div");
+  const badge = document.createElement("span");
+  badge.className = "course-badge" + (v.course === "revisar" ? " review" : "");
+  badge.textContent = v.course ? courseName(v.course) : "Pendent de processar";
+  badgeRow.appendChild(badge);
+  body.appendChild(badgeRow);
+
+  if (v.summary) {
+    const p = document.createElement("p");
+    p.className = "summary";
+    p.textContent = v.summary;
+    body.appendChild(p);
+  }
+
+  if (v.fitxa) {
+    const det = document.createElement("details");
+    const sum = document.createElement("summary");
+    sum.textContent = "Fitxa didàctica";
+    const div = document.createElement("div");
+    div.className = "fitxa";
+    div.textContent = v.fitxa;
+    det.appendChild(sum);
+    det.appendChild(div);
+    body.appendChild(det);
+  }
+
+  if (v.status === "error") {
+    const p = document.createElement("p");
+    p.className = "summary";
+    p.textContent = "⚠ No s'ha pogut processar (revisa la clau d'API i torna-ho a provar).";
+    body.appendChild(p);
+  }
+
+  const actions = document.createElement("div");
+  actions.className = "video-actions";
+
+  const open = document.createElement("a");
+  open.className = "button small";
+  open.href = v.url;
+  open.target = "_blank";
+  open.rel = "noopener";
+  open.textContent = "Obre a Instagram";
+  actions.appendChild(open);
+
+  const dl = document.createElement("button");
+  dl.className = "button small";
+  dl.textContent = "⬇ Baixar vídeo";
+  dl.title = "Copia el link i obre Snapinsta per baixar el vídeo";
+  dl.addEventListener("click", async () => {
+    try {
+      await navigator.clipboard.writeText(v.url);
+      toast("Link copiat: enganxa'l a Snapinsta");
+    } catch {
+      toast("Copia el link manualment des d'Instagram");
+    }
+    window.open("https://snapinsta.app/", "_blank", "noopener");
+  });
+  actions.appendChild(dl);
+
+  const sel = document.createElement("select");
+  sel.title = "Canviar el curs";
+  const opt0 = document.createElement("option");
+  opt0.value = "";
+  opt0.textContent = "Curs…";
+  sel.appendChild(opt0);
+  for (const c of COURSES) {
+    const o = document.createElement("option");
+    o.value = c.id;
+    o.textContent = c.name;
+    sel.appendChild(o);
+  }
+  if (v.course) sel.value = v.course;
+  sel.addEventListener("change", async () => {
+    if (!sel.value) return;
+    await patchVideo(v.id, { course: sel.value });
+    toast("Curs actualitzat");
+    loadCatalog();
+  });
+  actions.appendChild(sel);
+
+  const usedLabel = document.createElement("label");
+  usedLabel.className = "used-toggle";
+  const used = document.createElement("input");
+  used.type = "checkbox";
+  used.checked = !!v.used;
+  used.addEventListener("change", async () => {
+    await patchVideo(v.id, { used: used.checked ? 1 : 0 });
+    loadCatalog();
+  });
+  usedLabel.appendChild(used);
+  usedLabel.appendChild(document.createTextNode("Utilitzat a classe"));
+  actions.appendChild(usedLabel);
+
+  const del = document.createElement("button");
+  del.className = "button small danger";
+  del.textContent = "Esborrar";
+  del.addEventListener("click", async () => {
+    if (!confirm("Segur que vols esborrar aquest vídeo del catàleg?")) return;
+    await api(`/api/videos/${v.id}`, { method: "DELETE" });
+    toast("Vídeo esborrat");
+    loadCatalog();
+  });
+  actions.appendChild(del);
+
+  body.appendChild(actions);
+
+  const notes = document.createElement("textarea");
+  notes.className = "notes";
+  notes.placeholder = "Les teves notes (com explotar-lo a classe, recordatoris…)";
+  notes.value = v.notes || "";
+  notes.addEventListener("change", async () => {
+    await patchVideo(v.id, { notes: notes.value });
+    toast("Notes desades");
+  });
+  body.appendChild(notes);
+
+  el.appendChild(media);
+  el.appendChild(body);
+  return el;
+}
+
+function thumbPlaceholder() {
+  const d = document.createElement("div");
+  d.className = "thumb-placeholder";
+  d.textContent = "🎬";
+  return d;
+}
+
+async function patchVideo(id, fields) {
+  return api(`/api/videos/${id}`, {
+    method: "PATCH",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(fields),
+  });
+}
+
+$("#search").addEventListener("input", () => {
+  clearTimeout(searchTimer);
+  searchTimer = setTimeout(loadCatalog, 300);
+});
+
+/* ---------------- pujada ---------------- */
+
+const dropzone = $("#dropzone");
+const fileInput = $("#file-input");
+
+fileInput.addEventListener("change", () => {
+  if (fileInput.files.length) uploadFile(fileInput.files[0]);
+});
+
+["dragover", "dragenter"].forEach((ev) =>
+  dropzone.addEventListener(ev, (e) => {
+    e.preventDefault();
+    dropzone.classList.add("drag");
+  })
+);
+
+["dragleave", "drop"].forEach((ev) =>
+  dropzone.addEventListener(ev, (e) => {
+    e.preventDefault();
+    dropzone.classList.remove("drag");
+  })
+);
+
+dropzone.addEventListener("drop", (e) => {
+  const file = e.dataTransfer.files[0];
+  if (file) uploadFile(file);
+});
+
+async function uploadFile(file) {
+  $("#file-name").textContent = `Fitxer: ${file.name}`;
+  const fd = new FormData();
+  fd.append("file", file);
+  try {
+    const res = await api("/api/upload", { method: "POST", body: fd });
+    const box = $("#upload-result");
+    box.classList.remove("hidden");
+    box.innerHTML = `<strong>Fet!</strong> He trobat ${res.links_trobats} links d'Instagram
+      (${res.nouvus} de nous al catàleg).`;
+    $("#btn-process").disabled = res.nouvus === 0;
+    if (res.nouvus > 0) {
+      $("#process-status").textContent = `${res.nouvus} vídeos esperant la IA.`;
+    }
+  } catch (e) {
+    toast(`No he pogut llegir el fitxer: ${e.message}`);
+  }
+}
+
+$("#btn-process").addEventListener("click", async () => {
+  const btn = $("#btn-process");
+  btn.disabled = true;
+  $("#process-status").textContent = "Processant… pot trigar uns minuts, no tanquis l'app.";
+  try {
+    const res = await api("/api/process", { method: "POST" });
+    let msg = `Fet: ${res.processats} vídeos classificats`;
+    if (res.a_revisar) msg += `, ${res.a_revisar} a revisar a mà`;
+    if (res.errors && res.errors.length) msg += `. Problemes: ${res.errors[0]}`;
+    $("#process-status").textContent = msg;
+    toast(msg, 4000);
+    document.querySelector('[data-tab="catalog"]').click();
+  } catch (e) {
+    $("#process-status").textContent = "";
+    toast(`Error en processar: ${e.message}`, 5000);
+  } finally {
+    btn.disabled = false;
+  }
+});
+
+/* ---------------- configuració ---------------- */
+
+async function loadConfig() {
+  const cfg = await api("/api/config");
+  const el = $("#key-status");
+  el.textContent = cfg.has_key ? "✓ Clau d'API configurada" : "✗ Encara no has desat cap clau d'API";
+  el.className = "key-status " + (cfg.has_key ? "ok" : "ko");
+}
+
+$("#btn-save-key").addEventListener("click", async () => {
+  const key = $("#api-key").value.trim();
+  if (!key) { toast("Enganxa primer la clau"); return; }
+  try {
+    await api("/api/config", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ api_key: key }),
+    });
+    $("#api-key").value = "";
+    toast("Clau desada");
+    loadConfig();
+  } catch (e) {
+    toast(`No s'ha pogut desar: ${e.message}`);
+  }
+});
+
+/* ---------------- inici ---------------- */
+
+(async function init() {
+  try {
+    await loadCourses();
+    await loadCatalog();
+  } catch (e) {
+    toast(`No he pogut connectar amb el servidor: ${e.message}`, 6000);
+  }
+})();

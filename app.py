@@ -1,0 +1,541 @@
+#!/usr/bin/env python3
+"""Catàleg de vídeos didàctics — app local.
+
+Servidor HTTP amb només llibreries estàndard de Python. Executa `python app.py`
+i obre http://localhost:8000 al navegador.
+"""
+
+import json
+import os
+import re
+import sqlite3
+import threading
+import time
+import urllib.request
+import urllib.error
+from datetime import datetime, timezone
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import urlparse, parse_qs, unquote
+
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+DATA_DIR = os.path.join(BASE_DIR, "data")
+STATIC_DIR = os.path.join(BASE_DIR, "static")
+DB_PATH = os.path.join(DATA_DIR, "catalog.db")
+CONFIG_PATH = os.path.join(DATA_DIR, "config.json")
+
+MISTRAL_API_URL = "https://api.mistral.ai/v1/chat/completions"
+MISTRAL_MODEL = "mistral-small-latest"
+
+COURSES = {
+    "ciberseguretat": "Ciberseguretat",
+    "ia": "Intel·ligència Artificial",
+    "whatsapp": "WhatsApp",
+    "tecnologia": "Tecnologia sense por",
+    "altres": "Altres",
+    "revisar": "Cal revisar",
+}
+
+COURSES_PROMPT = """- ciberseguretat: contrasenyes, phishing, estafes, privadesa, seguretat al mòbil i a internet
+- ia: intel·ligència artificial, chatbots, eines d'IA, notícies o explicacions sobre IA
+- whatsapp: trucs, novetats, privadesa o ús de WhatsApp
+- tecnologia: tecnologia general per a gent gran: mòbil, ordinador, internet, apps del dia a dia, sense por de la tecnologia
+- altres: interessant però no encaixa en cap curs anterior
+- revisar: no hi ha prou informació per decidir"""
+
+DB_LOCK = threading.Lock()
+
+
+def now_iso():
+    return datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+
+# ---------------------------------------------------------------- base de dades
+
+def db():
+    os.makedirs(DATA_DIR, exist_ok=True)
+    conn = sqlite3.connect(DB_PATH)
+    conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA journal_mode=WAL")
+    return conn
+
+
+def init_db():
+    with DB_LOCK, db() as conn:
+        conn.execute(
+            """CREATE TABLE IF NOT EXISTS videos (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                url TEXT UNIQUE NOT NULL,
+                message_date TEXT,
+                added_at TEXT NOT NULL,
+                status TEXT NOT NULL DEFAULT 'pending',
+                course TEXT,
+                summary TEXT,
+                fitxa TEXT,
+                title TEXT,
+                author TEXT,
+                thumb TEXT,
+                used INTEGER NOT NULL DEFAULT 0,
+                notes TEXT NOT NULL DEFAULT '',
+                updated_at TEXT
+            )"""
+        )
+
+
+# ---------------------------------------------------------------- configuració
+
+def load_config():
+    try:
+        with open(CONFIG_PATH, "r", encoding="utf-8") as f:
+            return json.load(f)
+    except (OSError, json.JSONDecodeError):
+        return {}
+
+
+def save_config(cfg):
+    os.makedirs(DATA_DIR, exist_ok=True)
+    with open(CONFIG_PATH, "w", encoding="utf-8") as f:
+        json.dump(cfg, f, ensure_ascii=False, indent=2)
+
+
+def api_key():
+    return os.environ.get("MISTRAL_API_KEY") or load_config().get("api_key") or ""
+
+
+# ---------------------------------------------------------------- parser WhatsApp
+
+TS_RE = re.compile(
+    r"^\[?(\d{1,2})[/.\-](\d{1,2})[/.\-](\d{2,4}),?\s+"
+    r"(\d{1,2}:\d{2}(?::\d{2})?)(?::\d{1,3})?\]?\s*[-–]?\s*(.*)$"
+)
+URL_RE = re.compile(r"https?://\S+", re.IGNORECASE)
+
+
+def canonical_instagram(url):
+    """Normalitza un link d'Instagram a la seva forma canònica, o None."""
+    url = url.rstrip(".,;:!?»\")'")
+    parsed = urlparse(url)
+    host = parsed.netloc.lower().removeprefix("www.")
+    if host not in ("instagram.com", "instagr.am", "ddinstagram.com"):
+        return None
+    parts = [p for p in parsed.path.split("/") if p]
+    if not parts:
+        return None
+    if parts[0] in ("reel", "reels", "p", "tv") and len(parts) >= 2:
+        kind = "reel" if parts[0].startswith("reel") else parts[0]
+        return f"https://www.instagram.com/{kind}/{parts[1]}/"
+    if parts[0] == "share" and len(parts) >= 3:
+        return f"https://www.instagram.com/share/{parts[1]}/{parts[2]}/"
+    if parts[0] == "reel" or parts[0] == "p":
+        return f"https://www.instagram.com/{parts[0]}/{parts[1]}/"
+    return None
+
+
+def parse_whatsapp_export(text):
+    """Torna una llista de (data_missatge, url) dels links d'Instagram de l'export."""
+    messages = []
+    current_date = None
+    current_body = []
+    for line in text.splitlines():
+        line = line.lstrip("\u200e\u200f")
+        m = TS_RE.match(line)
+        if m:
+            if current_date is not None:
+                messages.append((current_date, "\n".join(current_body)))
+            day, month, year = m.group(1), m.group(2), m.group(3)
+            if len(year) == 2:
+                year = "20" + year
+            hour = m.group(4)
+            rest = m.group(5)
+            colon = rest.find(":")
+            body = rest[colon + 1:].strip() if colon != -1 else rest.strip()
+            current_date = f"{year.zfill(4)}-{month.zfill(2)}-{day.zfill(2)} {hour}"
+            current_body = [body]
+        elif current_date is not None:
+            current_body.append(line)
+    if current_date is not None:
+        messages.append((current_date, "\n".join(current_body)))
+
+    found = []
+    seen = set()
+    for date, body in messages:
+        for url in URL_RE.findall(body):
+            canon = canonical_instagram(url)
+            if canon and canon not in seen:
+                seen.add(canon)
+                found.append((date, canon, url))
+    return found
+
+
+# ---------------------------------------------------------------- metadades Instagram
+
+def fetch_og_metadata(url, timeout=8):
+    """Torna dict amb title/description/image del link, o {} si Instagram el bloqueja."""
+    req = urllib.request.Request(
+        url,
+        headers={
+            "User-Agent": (
+                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+                "(KHTML, like Gecko) Chrome/124.0 Safari/537.36"
+            ),
+            "Accept-Language": "ca,es;q=0.9,en;q=0.8",
+        },
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            html = resp.read(300_000).decode("utf-8", errors="replace")
+    except (urllib.error.URLError, OSError, ValueError):
+        return {}
+    meta = {}
+    tags = re.findall(r"<meta\b[^>]*>", html, re.IGNORECASE)
+
+    def pick(prop):
+        for tag in tags:
+            if not re.search(
+                r'(?:property|name)=["\']' + re.escape(prop) + r'["\']', tag, re.IGNORECASE
+            ):
+                continue
+            m = re.search(r'content=["\'](.*?)["\']', tag, re.IGNORECASE | re.DOTALL)
+            if m and m.group(1).strip():
+                return m.group(1).strip()
+        return ""
+
+    title = pick("og:title")
+    desc = pick("og:description")
+    image = pick("og:image")
+    if not title:
+        title = extract_title(html)
+    for key, val in (("title", title), ("description", desc), ("image", image)):
+        if val:
+            meta[key] = val
+    return meta
+
+
+def extract_title(html):
+    m = re.search(r"<title[^>]*>(.*?)</title\s*>", html, re.IGNORECASE | re.DOTALL)
+    if m:
+        return m.group(1).strip()
+    low = html.lower()
+    i = low.find("<title")
+    if i == -1:
+        return ""
+    j = html.find(">", i)
+    k = low.find("</title", j)
+    if j == -1 or k == -1:
+        return ""
+    return html[j + 1:k].strip()
+
+
+# ---------------------------------------------------------------- IA de Mistral
+
+def classify_video(meta):
+    """Crida a Mistral: classificació + resum + fitxa. Torna el dict del resultat."""
+    key = api_key()
+    if not key:
+        raise RuntimeError("Falta la clau d'API de Mistral (pestanya Configuració).")
+    info = "\n".join(f"{k}: {v}" for k, v in meta.items() if v) or "(sense informació)"
+    payload = {
+        "model": MISTRAL_MODEL,
+        "temperature": 0.2,
+        "response_format": {"type": "json_object"},
+        "messages": [
+            {
+                "role": "system",
+                "content": (
+                    "Ets un assistent d'un professor que dona classes de tecnologia a gent gran "
+                    "(tallers de ciberseguretat, IA, WhatsApp i ús de la tecnologia sense por). "
+                    "Rebràs la informació pública d'un vídeo d'Instagram i l'has de classificar.\n\n"
+                    "Cursos possibles:\n" + COURSES_PROMPT + "\n\n"
+                    "Respon NOMÉS un JSON amb aquestes claus:\n"
+                    '{"course": "una de: ciberseguretat|ia|whatsapp|tecnologia|altres|revisar", '
+                    '"summary": "resum de 1-3 frases del contingut del vídeo, en català", '
+                    '"fitxa": "fitxa didàctica en català: a quin moment del taller encaixa i una '
+                    'activitat o pregunta per proposar a classe (3-5 frases). Si course és revisar '
+                    'o altres, fitxa breu explicant què se sap del vídeo.", '
+                    '"confidence": "alta|mitjana|baixa"}\n\n'
+                    "IMPORTANT: només et pots basar en la informació rebuda. Si no n'hi ha prou per "
+                    "saber de què tracta el vídeo, fes servir course=revisar i no inventis contingut."
+                ),
+            },
+            {"role": "user", "content": f"Informació del vídeo:\n{info}"},
+        ],
+    }
+    req = urllib.request.Request(
+        MISTRAL_API_URL,
+        data=json.dumps(payload).encode("utf-8"),
+        headers={
+            "Content-Type": "application/json",
+            "Authorization": f"Bearer {key}",
+        },
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=60) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+    except urllib.error.HTTPError as e:
+        detail = e.read().decode("utf-8", errors="replace")[:300]
+        if e.code == 401:
+            raise RuntimeError("La clau d'API no és vàlida (revisa la Configuració).")
+        if e.code == 402 or "billing" in detail:
+            raise RuntimeError(
+                "El compte de Mistral no té crèdit d'API. Comprova a console.mistral.ai "
+                "que la clau és activa (el nivell gratuït inclou un límit d'ús)."
+            )
+        raise RuntimeError(f"Mistral API error {e.code}: {detail}")
+    except urllib.error.URLError as e:
+        raise RuntimeError(f"No he pogut connectar amb Mistral: {getattr(e, 'reason', e)}")
+    content = data["choices"][0]["message"]["content"]
+    result = json.loads(content)
+    course = result.get("course", "revisar")
+    if course not in COURSES:
+        course = "revisar"
+    return {
+        "course": course,
+        "summary": result.get("summary", ""),
+        "fitxa": result.get("fitxa", ""),
+        "confidence": result.get("confidence", ""),
+    }
+
+
+# ---------------------------------------------------------------- servidor
+
+class Handler(BaseHTTPRequestHandler):
+    server_version = "CatalogVideos/1.0"
+
+    def log_message(self, fmt, *args):
+        pass
+
+    def _send(self, code, body, ctype="application/json; charset=utf-8"):
+        if isinstance(body, (dict, list)):
+            body = json.dumps(body, ensure_ascii=False).encode("utf-8")
+        elif isinstance(body, str):
+            body = body.encode("utf-8")
+        self.send_response(code)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def _api(self, name):
+        parsed = urlparse(self.path)
+        return parsed.path == name
+
+    def do_GET(self):
+        parsed = urlparse(self.path)
+        path = parsed.path
+        if path == "/api/videos":
+            qs = parse_qs(parsed.query)
+            course = qs.get("course", [None])[0]
+            q = qs.get("q", [""])[0].strip()
+            self._send(200, self.list_videos(course, q))
+        elif path == "/api/config":
+            self._send(200, {"has_key": bool(api_key())})
+        elif path == "/api/courses":
+            self._send(200, [{"id": k, "name": v} for k, v in COURSES.items()])
+        elif path == "/api/stats":
+            self._send(200, self.stats())
+        elif path.startswith("/static/"):
+            self.serve_static(path)
+        elif path == "/":
+            self.serve_static("/static/index.html")
+        else:
+            self._send(404, {"error": "No trobat"})
+
+    def do_POST(self):
+        length = int(self.headers.get("Content-Length", 0))
+        raw = self.rfile.read(length) if length else b""
+        if self._api("/api/config"):
+            cfg = json.loads(raw.decode("utf-8") or "{}")
+            key = (cfg.get("api_key") or "").strip()
+            if not key:
+                self._send(400, {"error": "Clau buida"})
+                return
+            save_config({**load_config(), "api_key": key})
+            self._send(200, {"ok": True, "has_key": True})
+        elif self._api("/api/upload"):
+            self.handle_upload(raw)
+        elif self._api("/api/process"):
+            self.handle_process()
+        else:
+            self._send(404, {"error": "No trobat"})
+
+    def do_PATCH(self):
+        m = re.match(r"^/api/videos/(\d+)$", urlparse(self.path).path)
+        if not m:
+            self._send(404, {"error": "No trobat"})
+            return
+        length = int(self.headers.get("Content-Length", 0))
+        fields = json.loads(self.rfile.read(length).decode("utf-8") or "{}")
+        allowed = {"course", "used", "notes", "summary", "fitxa"}
+        updates = {k: v for k, v in fields.items() if k in allowed}
+        if not updates:
+            self._send(400, {"error": "Res a actualitzar"})
+            return
+        if "course" in updates and updates["course"] not in COURSES:
+            self._send(400, {"error": "Curs desconegut"})
+            return
+        updates["updated_at"] = now_iso()
+        with DB_LOCK, db() as conn:
+            sets = ", ".join(f"{k} = ?" for k in updates)
+            conn.execute(
+                f"UPDATE videos SET {sets} WHERE id = ?", (*updates.values(), m.group(1))
+            )
+            row = conn.execute("SELECT * FROM videos WHERE id = ?", (m.group(1),)).fetchone()
+        self._send(200, dict(row) if row else {})
+
+    def do_DELETE(self):
+        m = re.match(r"^/api/videos/(\d+)$", urlparse(self.path).path)
+        if not m:
+            self._send(404, {"error": "No trobat"})
+            return
+        with DB_LOCK, db() as conn:
+            conn.execute("DELETE FROM videos WHERE id = ?", (m.group(1),))
+        self._send(200, {"ok": True})
+
+    # ---- accions
+
+    def list_videos(self, course, q):
+        sql = "SELECT * FROM videos"
+        conds, params = [], []
+        if course and course != "tots":
+            conds.append("course = ?")
+            params.append(course)
+        if course == "sense_classificar":
+            conds = ["(course IS NULL OR course = 'revisar')"]
+            params = []
+        if q:
+            conds.append("(title LIKE ? OR summary LIKE ? OR fitxa LIKE ? OR notes LIKE ? OR url LIKE ?)")
+            like = f"%{q}%"
+            params += [like] * 5
+        if conds:
+            sql += " WHERE " + " AND ".join(conds)
+        sql += " ORDER BY message_date DESC, id DESC"
+        with DB_LOCK, db() as conn:
+            rows = conn.execute(sql, params).fetchall()
+        return [dict(r) for r in rows]
+
+    def stats(self):
+        with DB_LOCK, db() as conn:
+            rows = conn.execute(
+                "SELECT course, COUNT(*) AS n FROM videos GROUP BY course"
+            ).fetchall()
+        counts = {r["course"] or "sense": r["n"] for r in rows}
+        counts["tots"] = sum(counts.values())
+        return counts
+
+    def handle_upload(self, raw):
+        ctype = self.headers.get("Content-Type", "")
+        text = None
+        if "multipart/form-data" in ctype:
+            m = re.search(r'boundary="?([^";]+)"?', ctype)
+            if m:
+                boundary = m.group(1).encode()
+                for part in raw.split(b"--" + boundary):
+                    if b"filename=" in part:
+                        body = part.split(b"\r\n\r\n", 1)
+                        if len(body) == 2:
+                            text = body[1].rsplit(b"\r\n", 1)[0].decode("utf-8", errors="replace")
+                            break
+        else:
+            text = raw.decode("utf-8", errors="replace")
+        if not text:
+            self._send(400, {"error": "No he rebut el fitxer .txt"})
+            return
+        found = parse_whatsapp_export(text)
+        new_count = 0
+        with DB_LOCK, db() as conn:
+            for date, canon, url in found:
+                cur = conn.execute(
+                    "INSERT OR IGNORE INTO videos (url, message_date, added_at) VALUES (?, ?, ?)",
+                    (canon, date or None, now_iso()),
+                )
+                new_count += cur.rowcount
+        self._send(200, {"links_trobats": len(found), "nouvus": new_count})
+
+    def handle_process(self):
+        if not api_key():
+            self._send(400, {"error": "Primer configura la clau d'API de Mistral."})
+            return
+        with DB_LOCK, db() as conn:
+            pending = conn.execute(
+                "SELECT id, url FROM videos WHERE status = 'pending' ORDER BY id LIMIT 50"
+            ).fetchall()
+        done, review, errors = 0, 0, []
+        for row in pending:
+            vid, url = row["id"], row["url"]
+            try:
+                meta = fetch_og_metadata(url)
+                result = classify_video(meta)
+                status = "review" if result["course"] == "revisar" else "ready"
+                if status == "ready":
+                    done += 1
+                else:
+                    review += 1
+                with DB_LOCK, db() as conn:
+                    conn.execute(
+                        """UPDATE videos SET status=?, course=?, summary=?, fitxa=?,
+                           title=?, author=?, thumb=?, updated_at=? WHERE id=?""",
+                        (
+                            status, result["course"], result["summary"], result["fitxa"],
+                            meta.get("title"), None, meta.get("image"), now_iso(), vid,
+                        ),
+                    )
+            except Exception as e:
+                msg = str(e) or e.__class__.__name__
+                errors.append(msg)
+                with DB_LOCK, db() as conn:
+                    conn.execute(
+                        "UPDATE videos SET status='error', updated_at=? WHERE id=?",
+                        (now_iso(), vid),
+                    )
+                if "clau" in msg.lower():
+                    break
+            time.sleep(1.2)
+        self._send(200, {"processats": done, "a_revisar": review, "pendents_restants": 0, "errors": errors})
+
+    # ---- estàtics
+
+    def serve_static(self, path):
+        name = unquote(path[len("/static/"):])
+        safe = os.path.normpath(name).lstrip("/\\")
+        full = os.path.join(STATIC_DIR, safe)
+        if not full.startswith(STATIC_DIR) or not os.path.isfile(full):
+            self._send(404, {"error": "No trobat"})
+            return
+        ctypes = {
+            ".html": "text/html; charset=utf-8",
+            ".js": "text/javascript; charset=utf-8",
+            ".css": "text/css; charset=utf-8",
+            ".svg": "image/svg+xml",
+            ".png": "image/png",
+            ".ico": "image/x-icon",
+        }
+        ext = os.path.splitext(full)[1].lower()
+        with open(full, "rb") as f:
+            self._send(200, f.read(), ctypes.get(ext, "application/octet-stream"))
+
+
+def open_browser(port):
+    try:
+        import webbrowser
+        webbrowser.open(f"http://localhost:{port}")
+    except Exception:
+        pass
+
+
+def main():
+    init_db()
+    port = int(os.environ.get("PORT", "8000"))
+    server = ThreadingHTTPServer(("127.0.0.1", port), Handler)
+    url = f"http://localhost:{port}"
+    print(f"\n  Catàleg de vídeos didàctics")
+    print(f"  Obre {url} al navegador (s'obre automàticament...)")
+    print(f"  Per aturar l'app: Ctrl+C\n")
+    threading.Timer(0.8, open_browser, (port,)).start()
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        print("\nFins la propera!")
+
+
+if __name__ == "__main__":
+    main()
