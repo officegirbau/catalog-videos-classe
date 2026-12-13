@@ -331,14 +331,32 @@ async function uploadFile(file) {
 async function runProcess() {
   const btn = $("#btn-process");
   btn.disabled = true;
-  $("#process-status").textContent = "Processant… pot trigar uns minuts, no tanquis l'app.";
+  $("#process-status").textContent = "Processant…";
   try {
-    const res = await api("/api/process", { method: "POST" });
-    let msg = `Fet: ${res.processats} vídeos classificats automàticament`;
-    if (res.a_revisar) msg += `, ${res.a_revisar} amb poca informació (revisa'ls quan vulguis)`;
-    if (res.errors && res.errors.length) msg += `. Problemes: ${res.errors[0]}`;
-    $("#process-status").textContent = msg;
-    toast(msg, 4000);
+    let fets = 0;
+    let finalMsg = "";
+    while (true) {
+      const res = await api("/api/process", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ limit: 1 }),
+      });
+      fets += res.processats + res.a_revisar;
+      if (res.stop) {
+        finalMsg = `Aturat: ${(res.errors && res.errors[0]) || "error desconegut"}` +
+          (res.pendents_restants > 0 ? ` — en queden ${res.pendents_restants}, pots continuar més tard.` : "");
+        break;
+      }
+      if (res.pendents_restants === 0) {
+        finalMsg = `Fet! ${fets} vídeos processats amb la IA.`;
+        break;
+      }
+      $("#process-status").textContent =
+        `Processant amb la IA… ${fets} fets, en queden ${res.pendents_restants}. ` +
+        `Pots deixar-ho córrer i continuar després: no es perd res.`;
+    }
+    $("#process-status").textContent = finalMsg;
+    toast(finalMsg, 4000);
     document.querySelector('[data-tab="catalog"]').click();
   } catch (e) {
     $("#process-status").textContent = "";
