@@ -60,15 +60,19 @@
 
     <!-- ============ CONFIGURACIÓ ============ -->
     <section id="panel-config" class="panel">
-      <h2>Clau d'API de Mistral</h2>
+      <h2>Proveïdor d'IA i clau d'API</h2>
       <p id="key-status" class="key-status"></p>
-      <p>Es fa servir el <strong>nivell gratuït</strong> de Mistral. Crea la clau a
-        <a href="https://console.mistral.ai/api-keys" target="_blank" rel="noopener">console.mistral.ai → API Keys</a>
-        → <em>Create new key</em>. No cal cap targeta.</p>
+      <p>Perquè la IA classifiqui els vídeos cal una clau d'API. Tria un servei amb
+      <strong>nivell gratuït i sense targeta</strong>: <strong>Google Gemini</strong> (recomanat) o
+      <strong>Groq</strong>. Mistral només funciona amb un pla de pagament.</p>
+      <div class="key-row">
+        <select id="provider" title="Proveïdor d'IA"></select>
+      </div>
       <div class="key-row">
         <input id="api-key" type="password" placeholder="Enganxa aquí la teva clau d'API">
         <button id="btn-save-key" class="button primary">Desar</button>
       </div>
+      <p id="key-help" class="muted"></p>
       <p class="muted">La clau es guarda només al teu ordinador, al fitxer <code>data/config.json</code>,
       que no es puja mai a GitHub.</p>
     </section>

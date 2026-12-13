@@ -23,8 +23,30 @@ STATIC_DIR = os.path.join(BASE_DIR, "static")
 DB_PATH = os.path.join(DATA_DIR, "catalog.db")
 CONFIG_PATH = os.path.join(DATA_DIR, "config.json")
 
-MISTRAL_API_URL = "https://api.mistral.ai/v1/chat/completions"
-MISTRAL_MODEL = "mistral-small-latest"
+PROVIDERS = {
+    "gemini": {
+        "name": "Google Gemini (gratuït)",
+        "base_url": "https://generativelanguage.googleapis.com/v1beta/openai/",
+        "model": "gemini-2.0-flash",
+        "key_url": "https://aistudio.google.com/apikey",
+    },
+    "groq": {
+        "name": "Groq (gratuït)",
+        "base_url": "https://api.groq.com/openai/v1/",
+        "model": "llama-3.3-70b-versatile",
+        "key_url": "https://console.groq.com/keys",
+    },
+    "mistral": {
+        "name": "Mistral (cal pla de pagament)",
+        "base_url": "https://api.mistral.ai/v1/",
+        "model": "mistral-small-latest",
+        "key_url": "https://console.mistral.ai/api-keys",
+    },
+}
+
+
+class ConfigError(RuntimeError):
+    """Error de configuració (clau, crèdit, pla): atura el processament en lot."""
 
 COURSES = {
     "ciberseguretat": "Ciberseguretat",
@@ -98,7 +120,20 @@ def save_config(cfg):
 
 
 def api_key():
-    return os.environ.get("MISTRAL_API_KEY") or load_config().get("api_key") or ""
+    cfg = load_config()
+    if cfg.get("provider") == "mistral" and os.environ.get("MISTRAL_API_KEY"):
+        return os.environ["MISTRAL_API_KEY"]
+    return cfg.get("api_key") or ""
+
+
+def provider_config():
+    cfg = load_config()
+    pid = cfg.get("provider") if cfg.get("provider") in PROVIDERS else "mistral"
+    prov = dict(PROVIDERS[pid])
+    prov["id"] = pid
+    prov["model"] = cfg.get("model") or prov["model"]
+    prov["key"] = api_key()
+    return prov
 
 
 # ---------------------------------------------------------------- parser WhatsApp
@@ -305,13 +340,15 @@ def _fetch_html(url, timeout=8):
 # ---------------------------------------------------------------- IA de Mistral
 
 def classify_video(meta):
-    """Crida a Mistral: classificació + resum + fitxa. Torna el dict del resultat."""
-    key = api_key()
-    if not key:
-        raise RuntimeError("Falta la clau d'API de Mistral (pestanya Configuració).")
+    """Crida al proveïdor d'IA: classificació + resum + fitxa. Torna el dict del resultat."""
+    prov = provider_config()
+    if not prov["key"]:
+        raise ConfigError(
+            f"Falta la clau d'API de {prov['name']} (pestanya Configuració)."
+        )
     info = "\n".join(f"{k}: {v}" for k, v in meta.items() if v) or "(sense informació)"
     payload = {
-        "model": MISTRAL_MODEL,
+        "model": prov["model"],
         "temperature": 0.2,
         "response_format": {"type": "json_object"},
         "messages": [
@@ -337,11 +374,11 @@ def classify_video(meta):
         ],
     }
     req = urllib.request.Request(
-        MISTRAL_API_URL,
+        prov["base_url"] + "chat/completions",
         data=json.dumps(payload).encode("utf-8"),
         headers={
             "Content-Type": "application/json",
-            "Authorization": f"Bearer {key}",
+            "Authorization": f"Bearer {prov['key']}",
         },
         method="POST",
     )
@@ -350,16 +387,21 @@ def classify_video(meta):
             data = json.loads(resp.read().decode("utf-8"))
     except urllib.error.HTTPError as e:
         detail = e.read().decode("utf-8", errors="replace")[:300]
-        if e.code == 401:
-            raise RuntimeError("La clau d'API no és vàlida (revisa la Configuració).")
-        if e.code == 402 or "billing" in detail:
-            raise RuntimeError(
-                "El compte de Mistral no té crèdit d'API. Comprova a console.mistral.ai "
-                "que la clau és activa (el nivell gratuït inclou un límit d'ús)."
+        if e.code in (401, 403) or "api key" in detail.lower() or "api_key" in detail.lower():
+            raise ConfigError(
+                f"La clau d'API de {prov['name']} no és vàlida (revisa la Configuració)."
             )
-        raise RuntimeError(f"Mistral API error {e.code}: {detail}")
+        if e.code == 402 or "billing" in detail or "quota" in detail.lower():
+            raise ConfigError(
+                f"{prov['name']} diu que el compte no té accés a l'API. Si fas servir Mistral, "
+                "canvia de proveïdor (Gemini o Groq són gratuïts); si fas servir Gemini o Groq, "
+                "comprova la clau a " + prov["key_url"]
+            )
+        raise RuntimeError(f"Error {e.code} de {prov['name']}: {detail}")
     except urllib.error.URLError as e:
-        raise RuntimeError(f"No he pogut connectar amb Mistral: {getattr(e, 'reason', e)}")
+        raise RuntimeError(
+            f"No he pogut connectar amb {prov['name']}: {getattr(e, 'reason', e)}"
+        )
     content = data["choices"][0]["message"]["content"]
     result = json.loads(content)
     course = result.get("course", "revisar")
@@ -405,7 +447,16 @@ class Handler(BaseHTTPRequestHandler):
             q = qs.get("q", [""])[0].strip()
             self._send(200, self.list_videos(course, q))
         elif path == "/api/config":
-            self._send(200, {"has_key": bool(api_key())})
+            cfg = load_config()
+            self._send(200, {
+                "has_key": bool(api_key()),
+                "provider": cfg.get("provider") or "mistral",
+                "model": cfg.get("model") or "",
+                "providers": [
+                    {"id": pid, "name": p["name"], "key_url": p["key_url"]}
+                    for pid, p in PROVIDERS.items()
+                ],
+            })
         elif path == "/api/courses":
             self._send(200, [{"id": k, "name": v} for k, v in COURSES.items()])
         elif path == "/api/stats":
@@ -426,7 +477,15 @@ class Handler(BaseHTTPRequestHandler):
             if not key:
                 self._send(400, {"error": "Clau buida"})
                 return
-            save_config({**load_config(), "api_key": key})
+            new = {**load_config(), "api_key": key}
+            if cfg.get("provider") in PROVIDERS:
+                new["provider"] = cfg["provider"]
+            model = (cfg.get("model") or "").strip()
+            if model:
+                new["model"] = model
+            else:
+                new.pop("model", None)
+            save_config(new)
             self._send(200, {"ok": True, "has_key": True})
         elif self._api("/api/upload"):
             self.handle_upload(raw)
@@ -530,11 +589,11 @@ class Handler(BaseHTTPRequestHandler):
 
     def handle_process(self):
         if not api_key():
-            self._send(400, {"error": "Primer configura la clau d'API de Mistral."})
+            self._send(400, {"error": "Primer configura la clau d'API a la pestanya Configuració."})
             return
         with DB_LOCK, db() as conn:
             pending = conn.execute(
-                "SELECT id, url FROM videos WHERE status = 'pending' ORDER BY id LIMIT 50"
+                "SELECT id, url FROM videos WHERE status IN ('pending', 'error') ORDER BY id LIMIT 50"
             ).fetchall()
         done, review, errors = 0, 0, []
         for row in pending:
@@ -565,7 +624,7 @@ class Handler(BaseHTTPRequestHandler):
                         "UPDATE videos SET status='error', updated_at=? WHERE id=?",
                         (now_iso(), vid),
                     )
-                if "clau" in msg.lower():
+                if isinstance(e, ConfigError):
                     break
             time.sleep(1.2)
         self._send(200, {"processats": done, "a_revisar": review, "pendents_restants": 0, "errors": errors})
