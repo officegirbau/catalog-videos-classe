@@ -29,24 +29,31 @@ PROVIDERS = {
         "base_url": "https://generativelanguage.googleapis.com/v1beta/openai/",
         "model": "gemini-2.0-flash",
         "key_url": "https://aistudio.google.com/apikey",
+        "pace": 4.5,
     },
     "groq": {
         "name": "Groq (gratuït)",
         "base_url": "https://api.groq.com/openai/v1/",
         "model": "llama-3.3-70b-versatile",
         "key_url": "https://console.groq.com/keys",
+        "pace": 2.5,
     },
     "mistral": {
         "name": "Mistral (cal pla de pagament)",
         "base_url": "https://api.mistral.ai/v1/",
         "model": "mistral-small-latest",
         "key_url": "https://console.mistral.ai/api-keys",
+        "pace": 1.0,
     },
 }
 
 
 class ConfigError(RuntimeError):
     """Error de configuració (clau, crèdit, pla): atura el processament en lot."""
+
+
+class RateLimitError(RuntimeError):
+    """El servei ha arribat al límit gratuït: atura el lot deixant el vídeo pendent."""
 
 COURSES = {
     "ciberseguretat": "Ciberseguretat",
@@ -250,11 +257,11 @@ def extract_title(html):
 
 
 def fetch_instagram_data(url, timeout=8):
-    """Metadades completes d'un vídeo: OpenGraph + caption de la pàgina d'embed.
+    """Metadades completes d'un vídeo: pàgina d'embed pública primer, OpenGraph de reforç.
 
     Torna un dict amb title/description/author/image, o {} si no s'hi arriba.
     """
-    meta = fetch_og_metadata(url, timeout=timeout)
+    meta = {}
     try:
         html = _fetch_html(url.rstrip("/") + "/embed/captioned/", timeout=timeout)
     except (urllib.error.URLError, OSError, ValueError):
@@ -267,15 +274,17 @@ def fetch_instagram_data(url, timeout=8):
         )
         caption = _json_string(m.group(1)) if m else ""
         if caption:
-            prev = meta.get("description", "")
-            meta["description"] = (prev + "\n" + caption).strip() if prev else caption
-            meta.setdefault("title", caption[:80])
+            meta["description"] = caption
+            meta["title"] = caption[:80]
         m = re.search(r'"username":"((?:[^"\\]|\\.)*)"', html)
         if m:
-            meta.setdefault("author", _json_string(m.group(1)))
+            meta["author"] = _json_string(m.group(1))
         m = re.search(r'"display_url":"((?:[^"\\]|\\.)*)"', html)
         if m:
-            meta.setdefault("image", _json_string(m.group(1)))
+            meta["image"] = _json_string(m.group(1))
+    if not meta.get("description"):
+        for key, val in fetch_og_metadata(url, timeout=timeout).items():
+            meta.setdefault(key, val)
     return meta
 
 
@@ -391,13 +400,35 @@ def classify_video(meta):
             raise ConfigError(
                 f"La clau d'API de {prov['name']} no és vàlida (revisa la Configuració)."
             )
-        if e.code == 402 or "billing" in detail or "quota" in detail.lower():
+        if e.code == 429:
+            retry = e.headers.get("Retry-After") if e.headers else None
+            wait = min(float(retry), 30) if retry and retry.replace(".", "").isdigit() else 20
+            time.sleep(wait)
+            try:
+                req2 = urllib.request.Request(
+                    req.full_url, data=req.data, headers=req.headers, method="POST"
+                )
+                with urllib.request.urlopen(req2, timeout=60) as resp:
+                    data = json.loads(resp.read().decode("utf-8"))
+            except urllib.error.HTTPError as e2:
+                if e2.code == 429:
+                    raise RateLimitError(
+                        f"{prov['name']} ha arribat al límit gratuït de peticions. "
+                        "Continua més tard prenent «Tornar a processar vídeos pendents»."
+                    )
+                raise RuntimeError(f"Error {e2.code} de {prov['name']}.")
+            except urllib.error.URLError as e2:
+                raise RuntimeError(
+                    f"No he pogut connectar amb {prov['name']}: {getattr(e2, 'reason', e2)}"
+                )
+        elif e.code == 402 or "billing" in detail or "quota" in detail.lower():
             raise ConfigError(
                 f"{prov['name']} diu que el compte no té accés a l'API. Si fas servir Mistral, "
                 "canvia de proveïdor (Gemini o Groq són gratuïts); si fas servir Gemini o Groq, "
                 "comprova la clau a " + prov["key_url"]
             )
-        raise RuntimeError(f"Error {e.code} de {prov['name']}: {detail}")
+        else:
+            raise RuntimeError(f"Error {e.code} de {prov['name']}: {detail}")
     except urllib.error.URLError as e:
         raise RuntimeError(
             f"No he pogut connectar amb {prov['name']}: {getattr(e, 'reason', e)}"
@@ -471,6 +502,7 @@ class Handler(BaseHTTPRequestHandler):
     def do_POST(self):
         length = int(self.headers.get("Content-Length", 0))
         raw = self.rfile.read(length) if length else b""
+        self._last_body = raw
         if self._api("/api/config"):
             cfg = json.loads(raw.decode("utf-8") or "{}")
             key = (cfg.get("api_key") or "").strip()
@@ -591,13 +623,20 @@ class Handler(BaseHTTPRequestHandler):
         if not api_key():
             self._send(400, {"error": "Primer configura la clau d'API a la pestanya Configuració."})
             return
+        try:
+            limit = max(1, min(10, int(json.loads(self._last_body or b"{}").get("limit", 1))))
+        except (json.JSONDecodeError, TypeError, ValueError):
+            limit = 1
+        prov = provider_config()
         with DB_LOCK, db() as conn:
-            pending = conn.execute(
-                "SELECT id, url FROM videos WHERE status IN ('pending', 'error') ORDER BY id LIMIT 50"
+            rows = conn.execute(
+                "SELECT id, url FROM videos WHERE status IN ('pending', 'error') "
+                "ORDER BY id LIMIT ?", (limit,)
             ).fetchall()
-        done, review, errors = 0, 0, []
-        for row in pending:
+        done, review, errors, stop = 0, 0, [], False
+        for row in rows:
             vid, url = row["id"], row["url"]
+            time.sleep(prov["pace"])
             try:
                 meta = fetch_instagram_data(url)
                 result = classify_video(meta)
@@ -616,6 +655,24 @@ class Handler(BaseHTTPRequestHandler):
                             now_iso(), vid,
                         ),
                     )
+            except RateLimitError as e:
+                with DB_LOCK, db() as conn:
+                    conn.execute(
+                        "UPDATE videos SET status='pending', updated_at=? WHERE id=?",
+                        (now_iso(), vid),
+                    )
+                errors.append(str(e))
+                stop = True
+                break
+            except ConfigError as e:
+                errors.append(str(e))
+                with DB_LOCK, db() as conn:
+                    conn.execute(
+                        "UPDATE videos SET status='error', updated_at=? WHERE id=?",
+                        (now_iso(), vid),
+                    )
+                stop = True
+                break
             except Exception as e:
                 msg = str(e) or e.__class__.__name__
                 errors.append(msg)
@@ -624,10 +681,17 @@ class Handler(BaseHTTPRequestHandler):
                         "UPDATE videos SET status='error', updated_at=? WHERE id=?",
                         (now_iso(), vid),
                     )
-                if isinstance(e, ConfigError):
-                    break
-            time.sleep(1.2)
-        self._send(200, {"processats": done, "a_revisar": review, "pendents_restants": 0, "errors": errors})
+        with DB_LOCK, db() as conn:
+            remaining = conn.execute(
+                "SELECT COUNT(*) AS c FROM videos WHERE status IN ('pending', 'error')"
+            ).fetchone()["c"]
+        self._send(200, {
+            "processats": done,
+            "a_revisar": review,
+            "pendents_restants": remaining,
+            "errors": errors,
+            "stop": stop,
+        })
 
     # ---- estàtics
 
