@@ -18,7 +18,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse, parse_qs, unquote
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
-APP_VERSION = "9"
+APP_VERSION = "10"
 DATA_DIR = os.path.join(BASE_DIR, "data")
 STATIC_DIR = os.path.join(BASE_DIR, "static")
 DB_PATH = os.path.join(DATA_DIR, "catalog.db")
@@ -28,7 +28,7 @@ PROVIDERS = {
     "gemini": {
         "name": "Google Gemini (gratuït)",
         "base_url": "https://generativelanguage.googleapis.com/v1beta/openai/",
-        "model": "gemini-2.0-flash",
+        "model": "gemini-3.8-flash",
         "key_url": "https://aistudio.google.com/apikey",
         "pace": 4.5,
     },
@@ -509,19 +509,22 @@ class Handler(BaseHTTPRequestHandler):
         if self._api("/api/config"):
             cfg = json.loads(raw.decode("utf-8") or "{}")
             key = (cfg.get("api_key") or "").strip()
-            if not key:
-                self._send(400, {"error": "Clau buida"})
-                return
-            new = {**load_config(), "api_key": key}
-            if cfg.get("provider") in PROVIDERS:
-                new["provider"] = cfg["provider"]
             model = (cfg.get("model") or "").strip()
+            provider = cfg.get("provider") if cfg.get("provider") in PROVIDERS else None
+            if not key and not model and not provider:
+                self._send(400, {"error": "Res a desar"})
+                return
+            new = {**load_config()}
+            if key:
+                new["api_key"] = key
+            if provider:
+                new["provider"] = provider
             if model:
                 new["model"] = model
             else:
                 new.pop("model", None)
             save_config(new)
-            self._send(200, {"ok": True, "has_key": True})
+            self._send(200, {"ok": True, "has_key": bool(api_key())})
         elif self._api("/api/upload"):
             self.handle_upload(raw)
         elif self._api("/api/process"):

@@ -411,6 +411,7 @@ async function loadConfig() {
     sel.appendChild(o);
   }
   sel.value = cfg.provider;
+  $("#model").value = cfg.model || "";
   updateKeyHelp();
   const el = $("#key-status");
   const name = PROVIDERS.find((p) => p.id === cfg.provider)?.name || cfg.provider;
@@ -433,15 +434,23 @@ $("#provider").addEventListener("change", updateKeyHelp);
 
 $("#btn-save-key").addEventListener("click", async () => {
   const key = $("#api-key").value.trim();
-  if (!key) { toast("Enganxa primer la clau"); return; }
+  const model = $("#model").value.trim();
+  if (!key) {
+    if (!model) { toast("Escriu una clau o un model"); return; }
+    if (!PROVIDERS.find((p) => p.id === $("#provider").value)) { toast("Tria un proveïdor"); return; }
+    if (!confirm("Vols desar només el model, mantenint la clau actual?")) return;
+  }
   try {
+    const body = { provider: $("#provider").value };
+    if (key) body.api_key = key;
+    if (model) body.model = model;
     await api("/api/config", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ api_key: key, provider: $("#provider").value }),
+      body: JSON.stringify(body),
     });
     $("#api-key").value = "";
-    toast("Clau desada");
+    toast("Configuració desada");
     loadConfig();
   } catch (e) {
     toast(`No s'ha pogut desar: ${e.message}`);
