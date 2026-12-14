@@ -334,6 +334,7 @@ async function runProcess() {
   $("#process-status").textContent = "Processant…";
   try {
     let fets = 0;
+    let fails = 0;
     let finalMsg = "";
     while (true) {
       const res = await api("/api/process", {
@@ -341,7 +342,18 @@ async function runProcess() {
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ limit: 1 }),
       });
-      fets += res.processats + res.a_revisar;
+      const progressed = res.processats + res.a_revisar;
+      fets += progressed;
+      if (progressed === 0 && res.pendents_restants > 0) {
+        fails++;
+        if (fails >= 3) {
+          const err = (res.errors && res.errors[0]) || "error desconegut";
+          finalMsg = `Aturat: cap vídeo s'ha pogut processar. Últim error: ${err}`;
+          break;
+        }
+      } else {
+        fails = 0;
+      }
       if (res.stop) {
         finalMsg = `Aturat: ${(res.errors && res.errors[0]) || "error desconegut"}` +
           (res.pendents_restants > 0 ? ` — en queden ${res.pendents_restants}, pots continuar més tard.` : "");
@@ -356,11 +368,11 @@ async function runProcess() {
         `Pots deixar-ho córrer i continuar després: no es perd res.`;
     }
     $("#process-status").textContent = finalMsg;
-    toast(finalMsg, 4000);
+    toast(finalMsg, 5000);
     document.querySelector('[data-tab="catalog"]').click();
   } catch (e) {
     $("#process-status").textContent = "";
-    toast(`Error en processar: ${e.message}`, 5000);
+    toast(`Error en processar: ${e.message}`, 6000);
   } finally {
     btn.disabled = false;
   }
@@ -424,6 +436,12 @@ $("#btn-save-key").addEventListener("click", async () => {
 /* ---------------- inici ---------------- */
 
 (async function init() {
+  try {
+    const v = await api("/api/version");
+    $("#version").textContent = `Versió ${v.version}`;
+  } catch {
+    $("#version").textContent = "";
+  }
   try {
     await loadCourses();
     await loadCatalog();
