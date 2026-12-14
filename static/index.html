@@ -72,6 +72,11 @@
         <input id="api-key" type="password" placeholder="Enganxa aquí la teva clau d'API">
         <button id="btn-save-key" class="button primary">Desar</button>
       </div>
+      <div class="key-row">
+        <input id="model" type="text" placeholder="Model (opcional — per defecte el tria l'app)">
+      </div>
+      <p class="muted">Si algun dia veus un error «model no longer available», escriu aquí el nom del model
+      que et suggereixi el mateix error i prem Desar.</p>
       <p id="key-help" class="muted"></p>
       <p class="muted">La clau es guarda només al teu ordinador, al fitxer <code>data/config.json</code>,
       que no es puja mai a GitHub.</p>
@@ -80,6 +85,6 @@
 
   <div id="toast" class="toast hidden"></div>
   <footer id="version" class="version"></footer>
-  <script src="/static/app.js?v=9"></script>
+  <script src="/static/app.js?v=10"></script>
 </body>
 </html>
