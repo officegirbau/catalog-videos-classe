@@ -18,7 +18,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse, parse_qs, unquote
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
-APP_VERSION = "8"
+APP_VERSION = "9"
 DATA_DIR = os.path.join(BASE_DIR, "data")
 STATIC_DIR = os.path.join(BASE_DIR, "static")
 DB_PATH = os.path.join(DATA_DIR, "catalog.db")
@@ -589,8 +589,12 @@ class Handler(BaseHTTPRequestHandler):
             rows = conn.execute(
                 "SELECT course, COUNT(*) AS n FROM videos GROUP BY course"
             ).fetchall()
+            pendents = conn.execute(
+                "SELECT COUNT(*) AS c FROM videos WHERE status IN ('pending', 'error')"
+            ).fetchone()["c"]
         counts = {r["course"] or "sense": r["n"] for r in rows}
         counts["tots"] = sum(counts.values())
+        counts["pendents"] = pendents
         return counts
 
     def handle_upload(self, raw):

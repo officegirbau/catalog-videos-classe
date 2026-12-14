@@ -322,9 +322,24 @@ async function uploadFile(file) {
     } else {
       $("#process-status").textContent = "Cap vídeo nou: tots ja eren al catàleg.";
       toast("Cap vídeo nou al fitxer");
+      await refreshProcessButton();
     }
   } catch (e) {
     toast(`No he pogut llegir el fitxer: ${e.message}`);
+  }
+}
+
+async function refreshProcessButton() {
+  try {
+    const stats = await api("/api/stats");
+    const btn = $("#btn-process");
+    btn.disabled = !stats.pendents;
+    if (stats.pendents && !$("#process-status").textContent) {
+      $("#process-status").textContent =
+        `Hi ha ${stats.pendents} vídeos pendents de processar amb la IA.`;
+    }
+  } catch {
+    $("#btn-process").disabled = true;
   }
 }
 
@@ -374,7 +389,7 @@ async function runProcess() {
     $("#process-status").textContent = "";
     toast(`Error en processar: ${e.message}`, 6000);
   } finally {
-    btn.disabled = false;
+    refreshProcessButton();
   }
 }
 
@@ -445,6 +460,7 @@ $("#btn-save-key").addEventListener("click", async () => {
   try {
     await loadCourses();
     await loadCatalog();
+    await refreshProcessButton();
   } catch (e) {
     toast(`No he pogut connectar amb el servidor: ${e.message}`, 6000);
   }
