@@ -18,6 +18,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse, parse_qs, unquote
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+APP_VERSION = "8"
 DATA_DIR = os.path.join(BASE_DIR, "data")
 STATIC_DIR = os.path.join(BASE_DIR, "static")
 DB_PATH = os.path.join(DATA_DIR, "catalog.db")
@@ -477,6 +478,8 @@ class Handler(BaseHTTPRequestHandler):
             course = qs.get("course", [None])[0]
             q = qs.get("q", [""])[0].strip()
             self._send(200, self.list_videos(course, q))
+        elif path == "/api/version":
+            self._send(200, {"version": APP_VERSION})
         elif path == "/api/config":
             cfg = load_config()
             self._send(200, {
