@@ -18,7 +18,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse, parse_qs, unquote
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
-APP_VERSION = "10"
+APP_VERSION = "11"
 DATA_DIR = os.path.join(BASE_DIR, "data")
 STATIC_DIR = os.path.join(BASE_DIR, "static")
 DB_PATH = os.path.join(DATA_DIR, "catalog.db")
@@ -106,9 +106,13 @@ def init_db():
                 thumb TEXT,
                 used INTEGER NOT NULL DEFAULT 0,
                 notes TEXT NOT NULL DEFAULT '',
+                nota_original TEXT,
                 updated_at TEXT
             )"""
         )
+        cols = {r[1] for r in conn.execute("PRAGMA table_info(videos)")}
+        if "nota_original" not in cols:
+            conn.execute("ALTER TABLE videos ADD COLUMN nota_original TEXT")
 
 
 # ---------------------------------------------------------------- configuració
@@ -205,7 +209,9 @@ def parse_whatsapp_export(text):
             canon = canonical_instagram(url)
             if canon and canon not in seen:
                 seen.add(canon)
-                found.append((date, canon, url))
+                note = URL_RE.sub("", body)
+                note = re.sub(r"\s+", " ", note).strip()
+                found.append((date, canon, url, note[:300] or None))
     return found
 
 
@@ -376,8 +382,12 @@ def classify_video(meta):
                     'activitat o pregunta per proposar a classe (3-5 frases). Si course és revisar '
                     'o altres, fitxa breu explicant què se sap del vídeo.", '
                     '"confidence": "alta|mitjana|baixa"}\n\n'
-                    "IMPORTANT: només et pots basar en la informació rebuda. Si no n'hi ha prou per "
-                    "saber de què tracta el vídeo, fes servir course=revisar i no inventis contingut."
+                    "IMPORTANT: només et pots basar en la informació rebuda. Si reps "
+                    "'nota_del_professor' o 'notes_del_professor', són paraules del professor que "
+                    "JA HA VIST el vídeo: fes-les servir com a font principal i parteix d'allí per "
+                    "al resum i la fitxa, sense inventar detalls del vídeo que no constin. "
+                    "Si no hi ha prou informació per saber de què tracta el vídeo, fes servir "
+                    "course=revisar i no inventis contingut."
                 ),
             },
             {"role": "user", "content": f"Informació del vídeo:\n{info}"},
@@ -506,6 +516,10 @@ class Handler(BaseHTTPRequestHandler):
         length = int(self.headers.get("Content-Length", 0))
         raw = self.rfile.read(length) if length else b""
         self._last_body = raw
+        m = re.match(r"^/api/fitxa/(\d+)$", urlparse(self.path).path)
+        if m:
+            self.handle_fitxa(m.group(1))
+            return
         if self._api("/api/config"):
             cfg = json.loads(raw.decode("utf-8") or "{}")
             key = (cfg.get("api_key") or "").strip()
@@ -577,9 +591,10 @@ class Handler(BaseHTTPRequestHandler):
             conds = ["(course IS NULL OR course = 'revisar')"]
             params = []
         if q:
-            conds.append("(title LIKE ? OR summary LIKE ? OR fitxa LIKE ? OR notes LIKE ? OR url LIKE ?)")
+            conds.append("(title LIKE ? OR summary LIKE ? OR fitxa LIKE ? OR notes LIKE ? "
+                         "OR nota_original LIKE ? OR url LIKE ?)")
             like = f"%{q}%"
-            params += [like] * 5
+            params += [like] * 6
         if conds:
             sql += " WHERE " + " AND ".join(conds)
         sql += " ORDER BY message_date DESC, id DESC"
@@ -593,7 +608,8 @@ class Handler(BaseHTTPRequestHandler):
                 "SELECT course, COUNT(*) AS n FROM videos GROUP BY course"
             ).fetchall()
             pendents = conn.execute(
-                "SELECT COUNT(*) AS c FROM videos WHERE status IN ('pending', 'error')"
+                "SELECT COUNT(*) AS c FROM videos WHERE status IN ('pending', 'error') "
+                "OR (status = 'review' AND nota_original IS NOT NULL)"
             ).fetchone()["c"]
         counts = {r["course"] or "sense": r["n"] for r in rows}
         counts["tots"] = sum(counts.values())
@@ -621,13 +637,65 @@ class Handler(BaseHTTPRequestHandler):
         found = parse_whatsapp_export(text)
         new_count = 0
         with DB_LOCK, db() as conn:
-            for date, canon, url in found:
-                cur = conn.execute(
-                    "INSERT OR IGNORE INTO videos (url, message_date, added_at) VALUES (?, ?, ?)",
-                    (canon, date or None, now_iso()),
-                )
-                new_count += cur.rowcount
+            for date, canon, url, note in found:
+                existing = conn.execute(
+                    "SELECT nota_original FROM videos WHERE url = ?", (canon,)
+                ).fetchone()
+                if existing is None:
+                    conn.execute(
+                        "INSERT INTO videos (url, message_date, added_at, nota_original) "
+                        "VALUES (?, ?, ?, ?)",
+                        (canon, date or None, now_iso(), note),
+                    )
+                    new_count += 1
+                elif note and not existing["nota_original"]:
+                    conn.execute(
+                        "UPDATE videos SET nota_original = ? WHERE url = ?", (note, canon)
+                    )
         self._send(200, {"links_trobats": len(found), "nouvus": new_count})
+
+    def handle_fitxa(self, vid):
+        if not api_key():
+            self._send(400, {"error": "Primer configura la clau d'API a la pestanya Configuració."})
+            return
+        with DB_LOCK, db() as conn:
+            row = conn.execute("SELECT * FROM videos WHERE id = ?", (vid,)).fetchone()
+        if row is None:
+            self._send(404, {"error": "Vídeo no trobat"})
+            return
+        meta = {}
+        if row["nota_original"]:
+            meta["nota_del_professor"] = row["nota_original"]
+        if row["notes"]:
+            meta["notes_del_professor"] = row["notes"]
+        if row["title"] and row["title"] != "Instagram":
+            meta["title"] = row["title"]
+        if row["author"]:
+            meta["author"] = row["author"]
+        if not meta:
+            self._send(400, {
+                "error": "No tinc cap nota teva per aquest vídeo. Escriu 3-4 paraules a "
+                         "«Les teves notes» (a què serveix, de què va) i torna-ho a provar."
+            })
+            return
+        try:
+            result = classify_video(meta)
+        except ConfigError as e:
+            self._send(400, {"error": str(e)})
+            return
+        except Exception as e:
+            self._send(500, {"error": str(e) or e.__class__.__name__})
+            return
+        status = "review" if result["course"] == "revisar" else "ready"
+        with DB_LOCK, db() as conn:
+            conn.execute(
+                """UPDATE videos SET status=?, course=?, summary=?, fitxa=?,
+                   updated_at=? WHERE id=?""",
+                (status, result["course"], result["summary"], result["fitxa"],
+                 now_iso(), vid),
+            )
+            updated = conn.execute("SELECT * FROM videos WHERE id = ?", (vid,)).fetchone()
+        self._send(200, dict(updated))
 
     def handle_process(self):
         if not api_key():
@@ -640,7 +708,9 @@ class Handler(BaseHTTPRequestHandler):
         prov = provider_config()
         with DB_LOCK, db() as conn:
             rows = conn.execute(
-                "SELECT id, url FROM videos WHERE status IN ('pending', 'error') "
+                "SELECT id, url, nota_original FROM videos "
+                "WHERE status IN ('pending', 'error') "
+                "OR (status = 'review' AND nota_original IS NOT NULL) "
                 "ORDER BY id LIMIT ?", (limit,)
             ).fetchall()
         done, review, errors, stop = 0, 0, [], False
@@ -649,6 +719,8 @@ class Handler(BaseHTTPRequestHandler):
             time.sleep(prov["pace"])
             try:
                 meta = fetch_instagram_data(url)
+                if row["nota_original"]:
+                    meta["nota_del_professor"] = row["nota_original"]
                 result = classify_video(meta)
                 status = "review" if result["course"] == "revisar" else "ready"
                 if status == "ready":
@@ -693,7 +765,8 @@ class Handler(BaseHTTPRequestHandler):
                     )
         with DB_LOCK, db() as conn:
             remaining = conn.execute(
-                "SELECT COUNT(*) AS c FROM videos WHERE status IN ('pending', 'error')"
+                "SELECT COUNT(*) AS c FROM videos WHERE status IN ('pending', 'error') "
+                "OR (status = 'review' AND nota_original IS NOT NULL)"
             ).fetchone()["c"]
         self._send(200, {
             "processats": done,

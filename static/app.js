@@ -165,8 +165,36 @@ function videoCard(v) {
     body.appendChild(p);
   }
 
+  if (v.nota_original) {
+    const nota = document.createElement("p");
+    nota.className = "nota-original";
+    nota.textContent = `📝 La teva nota d'WhatsApp: ${v.nota_original}`;
+    body.appendChild(nota);
+  }
+
   const actions = document.createElement("div");
   actions.className = "video-actions";
+
+  const fitxaBtn = document.createElement("button");
+  fitxaBtn.className = "button small";
+  fitxaBtn.textContent = "✨ Generar fitxa amb la IA";
+  fitxaBtn.title = "Fa la fitxa didàctica a partir de les teves notes";
+  fitxaBtn.addEventListener("click", async () => {
+    fitxaBtn.disabled = true;
+    fitxaBtn.textContent = "Generant…";
+    try {
+      const upd = await api(`/api/fitxa/${v.id}`, { method: "POST" });
+      toast(upd.course === "revisar"
+        ? "La IA encara no en té prou: afegeix més detalls a les notes"
+        : "Fitxa generada");
+      loadCatalog();
+    } catch (e) {
+      toast(e.message, 5000);
+      fitxaBtn.disabled = false;
+      fitxaBtn.textContent = "✨ Generar fitxa amb la IA";
+    }
+  });
+  actions.appendChild(fitxaBtn);
 
   const open = document.createElement("a");
   open.className = "button small";

@@ -121,6 +121,15 @@ h2:first-child { margin-top: 0; }
 
 .video .summary { margin: 6px 0; line-height: 1.5; }
 
+.nota-original {
+  font-size: 15px;
+  color: var(--warn);
+  background: var(--warn-soft);
+  border-radius: 8px;
+  padding: 6px 10px;
+  margin: 6px 0;
+}
+
 .video details { margin: 8px 0; }
 .video summary { cursor: pointer; font-weight: 600; color: var(--accent); }
 
